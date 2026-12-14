@@ -17,6 +17,9 @@
   const dropZone = document.getElementById('dropZone');
   const canvasStage = document.getElementById('canvasStage');
   const photoCanvas = document.getElementById('photoCanvas');
+  const zoomInBtn = document.getElementById('zoomInBtn');
+  const zoomOutBtn = document.getElementById('zoomOutBtn');
+  const zoomResetBtn = document.getElementById('zoomResetBtn');
   const canvasGuide = document.getElementById('canvasGuide');
   const analysisMeta = document.getElementById('analysisMeta');
 
@@ -36,6 +39,14 @@
 
   const ctx = photoCanvas.getContext('2d');
 
+  // High-res sampling cap and interaction constants
+  const MAX_OFFSCREEN_DIM = 4000;
+  const ZOOM_STEP = 1.5;
+  const LOUPE_SIZE = 112;
+  const HANDLE_VISUAL_RADIUS = 7.5;
+  const HANDLE_HIT_RADIUS_MOUSE = 22; // 44px diameter
+  const HANDLE_HIT_RADIUS_TOUCH = 26; // 52px diameter (>= 44px)
+
   // Default band presets when switching counts manually
   const DEFAULT_BANDS = {
     4: ['brown', 'black', 'red', 'gold'],
@@ -50,12 +61,26 @@
     sourceMode: 'manual', // 'manual' | 'photo'
     bodyType: 'beige',
     image: null,
-    offscreen: null, // full/capped source image canvas for pixel sampling
+    offscreen: null, // full-res (capped at 4000px long side) source canvas for pixel sampling
     displayWidth: 0,
     displayHeight: 0,
+    viewport: null, // { imgW, imgH, viewW, viewH, fitScale, zoom, scale, offsetX, offsetY }
     line: null, // { x0, y0, x1, y1 } in normalized [0..1] image coordinates
     dragMode: null, // 'new' | 'start' | 'end'
-    pendingTapStart: null, // { x, y } in normalized coords for tap-then-tap
+    gestureMode: 'none', // 'none' | 'draw' | 'pan' | 'pinch' | 'pinch-cooldown'
+    activePointers: new Map(), // pointerId -> { x, y, pointerType }
+    activeDrawPointerId: null,
+    activeDrawPointerType: 'mouse',
+    drawStartScreen: null,
+    drawSnapshot: null,
+    pinchPrev: null,
+    panPrev: null,
+    spacePressed: false,
+    pointerOverCanvas: false,
+    loupeVisible: false,
+    loupeNormPoint: null,
+    loupeScreenPoint: null,
+    pendingTapStart: null, // { x, y } in normalized image coords for tap-then-tap
     lastAnalysis: null,
     openDropdownIndex: -1,
     focusedOptionIndex: -1,
@@ -133,13 +158,19 @@
     state.line = null;
     state.pendingTapStart = null;
     state.lastAnalysis = null;
+    state.dragMode = null;
+    state.gestureMode = 'none';
+    state.activePointers.clear();
+    state.activeDrawPointerId = null;
+    state.drawSnapshot = null;
+    state.viewport = null;
+    hideLoupe();
 
-    // Prepare offscreen canvas capped at 1600px on longest side for fast, sharp pixel reads
-    const maxDim = 1600;
+    // Keep full native resolution up to 4000px on longest side for zoom-independent pixel sampling
     let ow = img.naturalWidth || img.width;
     let oh = img.naturalHeight || img.height;
-    if (Math.max(ow, oh) > maxDim) {
-      const ratio = maxDim / Math.max(ow, oh);
+    if (Math.max(ow, oh) > MAX_OFFSCREEN_DIM) {
+      const ratio = MAX_OFFSCREEN_DIM / Math.max(ow, oh);
       ow = Math.round(ow * ratio);
       oh = Math.round(oh * ratio);
     }
@@ -158,62 +189,119 @@
     analysisMeta.hidden = true;
     canvasStatus.textContent = '抵抗本体の端から端へなぞってください';
 
-    resizeDisplayCanvas();
+    resizeDisplayCanvas(true);
     drawCanvas();
   }
 
-  function resizeDisplayCanvas() {
+  function resizeDisplayCanvas(resetToFit = false) {
     if (!state.offscreen) return;
     const stageWidth = Math.max(260, Math.floor(canvasStage.clientWidth || 340));
-    const maxHeight = Math.min(460, Math.floor(window.innerHeight * 0.52));
     const aspect = state.offscreen.width / state.offscreen.height;
+    const isCompact = window.innerWidth < 880;
+    const maxHeight = isCompact
+      ? Math.min(540, Math.floor(window.innerHeight * 0.6))
+      : Math.min(560, Math.floor(window.innerHeight * 0.62));
+    const minHeight = Math.min(
+      maxHeight,
+      isCompact ? Math.max(240, Math.floor(window.innerHeight * 0.42)) : 340
+    );
 
-    let dw = stageWidth;
-    let dh = Math.round(dw / aspect);
-    if (dh > maxHeight) {
-      dh = maxHeight;
-      dw = Math.round(dh * aspect);
-    }
+    const viewW = stageWidth;
+    const viewH = clamp(Math.round(stageWidth / aspect), minHeight, maxHeight);
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    state.displayWidth = dw;
-    state.displayHeight = dh;
+    state.displayWidth = viewW;
+    state.displayHeight = viewH;
 
-    photoCanvas.width = Math.round(dw * dpr);
-    photoCanvas.height = Math.round(dh * dpr);
-    photoCanvas.style.width = `${dw}px`;
-    photoCanvas.style.height = `${dh}px`;
+    photoCanvas.width = Math.round(viewW * dpr);
+    photoCanvas.height = Math.round(viewH * dpr);
+    photoCanvas.style.width = `${viewW}px`;
+    photoCanvas.style.height = `${viewH}px`;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    if (resetToFit || !state.viewport) {
+      state.viewport = D.createFitViewport(
+        state.offscreen.width,
+        state.offscreen.height,
+        viewW,
+        viewH
+      );
+    } else {
+      state.viewport = D.resizeViewport(state.viewport, viewW, viewH);
+    }
+    updateZoomControls();
+  }
+
+  function updateZoomControls() {
+    const vp = state.viewport;
+    if (!vp) return;
+    const atFit = vp.zoom <= D.VIEWPORT_MIN_ZOOM + 0.001;
+    const atMax = vp.zoom >= D.VIEWPORT_MAX_ZOOM - 0.001;
+    zoomInBtn.disabled = atMax;
+    zoomOutBtn.disabled = atFit;
+    zoomResetBtn.disabled = atFit;
+    canvasStage.dataset.zoom = vp.zoom.toFixed(2);
+  }
+
+  function updateCanvasCursor(hoverScreenPt = null) {
+    photoCanvas.classList.remove('cursor-grab', 'cursor-grabbing');
+    if (state.gestureMode === 'pan' || (state.gestureMode === 'draw' && state.dragMode !== 'new')) {
+      photoCanvas.classList.add('cursor-grabbing');
+      return;
+    }
+    if (state.spacePressed) {
+      photoCanvas.classList.add('cursor-grab');
+      return;
+    }
+    if (hoverScreenPt && state.line && state.viewport) {
+      const hit = hitTestLineHandle(hoverScreenPt.x, hoverScreenPt.y, HANDLE_HIT_RADIUS_MOUSE);
+      if (hit) {
+        photoCanvas.classList.add('cursor-grab');
+      }
+    }
   }
 
   function drawCanvas() {
-    if (!state.offscreen) return;
-    const dw = state.displayWidth;
-    const dh = state.displayHeight;
-    ctx.clearRect(0, 0, dw, dh);
-    ctx.drawImage(state.offscreen, 0, 0, dw, dh);
+    if (!state.offscreen || !state.viewport) return;
+    const vp = state.viewport;
+    ctx.clearRect(0, 0, vp.viewW, vp.viewH);
+
+    // Draw zoomed/panned image from full-res offscreen source
+    ctx.save();
+    ctx.imageSmoothingEnabled = vp.scale < 2.5;
+    ctx.drawImage(
+      state.offscreen,
+      vp.offsetX,
+      vp.offsetY,
+      vp.imgW * vp.scale,
+      vp.imgH * vp.scale
+    );
+    ctx.restore();
 
     if (state.pendingTapStart && !state.line) {
-      const px = state.pendingTapStart.x * dw;
-      const py = state.pendingTapStart.y * dh;
-      drawHandle(px, py, '始点');
+      const pt = D.normToScreen(state.pendingTapStart.x, state.pendingTapStart.y, vp);
+      drawHandle(pt.sx, pt.sy);
     }
 
     if (!state.line) return;
 
-    const x0 = state.line.x0 * dw;
-    const y0 = state.line.y0 * dh;
-    const x1 = state.line.x1 * dw;
-    const y1 = state.line.y1 * dh;
+    const p0 = D.normToScreen(state.line.x0, state.line.y0, vp);
+    const p1 = D.normToScreen(state.line.x1, state.line.y1, vp);
+    const x0 = p0.sx;
+    const y0 = p0.sy;
+    const x1 = p1.sx;
+    const y1 = p1.sy;
     const dx = x1 - x0;
     const dy = y1 - y0;
     const len = Math.hypot(dx, dy);
 
     if (len >= 4) {
-      const nx = (-dy / len) * 5;
-      const ny = (dx / len) * 5;
+      const samp = D.computeSamplingParams(state.line, vp.imgW, vp.imgH);
+      const corridorHalfPx = clamp(samp.halfWidth * vp.scale, 4, 28);
+      const nx = (-dy / len) * corridorHalfPx;
+      const ny = (dx / len) * corridorHalfPx;
 
-      // Subtle translucent sampling strip corridor
+      // Subtle translucent sampling strip corridor (tracks true image-space strip width)
       ctx.save();
       ctx.beginPath();
       ctx.moveTo(x0 + nx, y0 + ny);
@@ -224,7 +312,7 @@
       ctx.fillStyle = 'rgba(37, 99, 235, 0.16)';
       ctx.fill();
 
-      // White outer line for contrast on dark or bright resistors
+      // White outer line for contrast on dark or bright resistors (constant on-screen thickness)
       ctx.beginPath();
       ctx.moveTo(x0, y0);
       ctx.lineTo(x1, y1);
@@ -242,7 +330,7 @@
       ctx.lineCap = 'round';
       ctx.stroke();
 
-      // Draw detected band tick marks along the line
+      // Draw detected band tick marks along the line (constant on-screen size)
       if (state.lastAnalysis && state.lastAnalysis.ok && state.lastAnalysis.bands.length > 0) {
         const rev = state.lastAnalysis.orientation.reversed;
         for (const band of state.lastAnalysis.bands) {
@@ -259,11 +347,11 @@
           ctx.strokeStyle = band.classification.closeCall ? '#f59e0b' : '#ffffff';
           ctx.stroke();
         }
-        // Small directional arrow tip on the reading-order end
+        // Small directional halo on the reading-order end
         const endX = rev ? x0 : x1;
         const endY = rev ? y0 : y1;
         ctx.beginPath();
-        ctx.arc(endX, endY, 10, 0, Math.PI * 2);
+        ctx.arc(endX, endY, 11, 0, Math.PI * 2);
         ctx.strokeStyle = 'rgba(29, 78, 216, 0.35)';
         ctx.lineWidth = 2;
         ctx.stroke();
@@ -273,12 +361,13 @@
 
     drawHandle(x0, y0);
     drawHandle(x1, y1);
+    drawLoupeOverlay();
   }
 
   function drawHandle(x, y) {
     ctx.save();
     ctx.beginPath();
-    ctx.arc(x, y, 7, 0, Math.PI * 2);
+    ctx.arc(x, y, HANDLE_VISUAL_RADIUS, 0, Math.PI * 2);
     ctx.fillStyle = '#ffffff';
     ctx.fill();
     ctx.lineWidth = 2.5;
@@ -287,97 +376,444 @@
     ctx.restore();
   }
 
-  // --- Pointer Line Drawing ---
+  // --- Precision Loupe Magnifier (drawn directly on #photoCanvas for crisp, flicker-free mobile rendering) ---
 
-  function getCanvasNormPoint(ev) {
-    const rect = photoCanvas.getBoundingClientRect();
-    const x = clamp((ev.clientX - rect.left) / Math.max(1, rect.width), 0, 1);
-    const y = clamp((ev.clientY - rect.top) / Math.max(1, rect.height), 0, 1);
-    return { x, y, px: x * state.displayWidth, py: y * state.displayHeight };
+  function showLoupeAt(normPt, screenPt) {
+    state.loupeVisible = true;
+    state.loupeNormPoint = { x: normPt.x, y: normPt.y };
+    state.loupeScreenPoint = { x: screenPt.x, y: screenPt.y };
   }
 
-  photoCanvas.addEventListener('pointerdown', (ev) => {
-    if (!state.offscreen) return;
-    ev.preventDefault();
-    photoCanvas.setPointerCapture(ev.pointerId);
+  function hideLoupe() {
+    state.loupeVisible = false;
+    state.loupeNormPoint = null;
+    state.loupeScreenPoint = null;
+    delete canvasStage.dataset.loupe;
+    delete canvasStage.dataset.loupeCx;
+    delete canvasStage.dataset.loupeCy;
+  }
 
-    const pt = getCanvasNormPoint(ev);
-    const handleHitRadius = 22;
+  function drawLoupeOverlay() {
+    if (
+      !state.loupeVisible ||
+      !state.offscreen ||
+      !state.viewport ||
+      !state.loupeNormPoint ||
+      !state.loupeScreenPoint
+    ) {
+      delete canvasStage.dataset.loupe;
+      delete canvasStage.dataset.loupeCx;
+      delete canvasStage.dataset.loupeCy;
+      return;
+    }
 
-    if (state.line) {
-      const sx = state.line.x0 * state.displayWidth;
-      const sy = state.line.y0 * state.displayHeight;
-      const ex = state.line.x1 * state.displayWidth;
-      const ey = state.line.y1 * state.displayHeight;
+    const vp = state.viewport;
+    const radius = LOUPE_SIZE / 2;
+    const margin = 10;
+    const gap = state.activeDrawPointerType === 'touch' ? 44 : 26;
+    const sx = state.loupeScreenPoint.x;
+    const sy = state.loupeScreenPoint.y;
 
-      if (Math.hypot(pt.px - sx, pt.py - sy) <= handleHitRadius) {
-        state.dragMode = 'start';
-        return;
-      }
-      if (Math.hypot(pt.px - ex, pt.py - ey) <= handleHitRadius) {
-        state.dragMode = 'end';
-        return;
+    // Position offset above the finger/cursor so it isn't occluded; fall back to side/below near top edge
+    let cx = clamp(sx, radius + margin, Math.max(radius + margin, vp.viewW - radius - margin));
+    let cy = sy - radius - gap;
+    if (cy < radius + margin) {
+      const sideRight = sx + radius + gap;
+      const sideLeft = sx - radius - gap;
+      if (sideRight <= vp.viewW - radius - margin) {
+        cx = sideRight;
+        cy = clamp(sy, radius + margin, Math.max(radius + margin, vp.viewH - radius - margin));
+      } else if (sideLeft >= radius + margin) {
+        cx = sideLeft;
+        cy = clamp(sy, radius + margin, Math.max(radius + margin, vp.viewH - radius - margin));
+      } else {
+        cy = Math.min(vp.viewH - radius - margin, sy + radius + gap);
       }
     }
 
-    // If user previously tapped a start point, complete the line with this tap
+    canvasStage.dataset.loupe = 'active';
+    canvasStage.dataset.loupeCx = String(Math.round(cx));
+    canvasStage.dataset.loupeCy = String(Math.round(cy));
+
+    // 4x relative to fit (or at least 2.5x relative to current zoomed view)
+    const loupeScale = Math.min(
+      Math.max(vp.fitScale * 4, vp.scale * 2.5),
+      Math.max(vp.fitScale * 16, 12)
+    );
+    const ix = state.loupeNormPoint.x * vp.imgW;
+    const iy = state.loupeNormPoint.y * vp.imgH;
+
+    // Drop shadow backdrop circle
+    ctx.save();
+    ctx.shadowColor = 'rgba(24, 24, 27, 0.28)';
+    ctx.shadowBlur = 18;
+    ctx.shadowOffsetY = 6;
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+    ctx.fillStyle = '#eceae4';
+    ctx.fill();
+    ctx.restore();
+
+    // Clipped magnified image + line + crosshair
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+    ctx.clip();
+
+    ctx.fillStyle = '#eceae4';
+    ctx.fillRect(cx - radius, cy - radius, LOUPE_SIZE, LOUPE_SIZE);
+
+    ctx.imageSmoothingEnabled = loupeScale < 2;
+    ctx.drawImage(
+      state.offscreen,
+      cx - ix * loupeScale,
+      cy - iy * loupeScale,
+      vp.imgW * loupeScale,
+      vp.imgH * loupeScale
+    );
+
+    if (state.line) {
+      const lx0 = cx + (state.line.x0 * vp.imgW - ix) * loupeScale;
+      const ly0 = cy + (state.line.y0 * vp.imgH - iy) * loupeScale;
+      const lx1 = cx + (state.line.x1 * vp.imgW - ix) * loupeScale;
+      const ly1 = cy + (state.line.y1 * vp.imgH - iy) * loupeScale;
+      if (Math.hypot(lx1 - lx0, ly1 - ly0) >= 2) {
+        ctx.beginPath();
+        ctx.moveTo(lx0, ly0);
+        ctx.lineTo(lx1, ly1);
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+        ctx.lineWidth = 3.5;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(lx0, ly0);
+        ctx.lineTo(lx1, ly1);
+        ctx.strokeStyle = '#1d4ed8';
+        ctx.lineWidth = 1.6;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+      }
+    }
+
+    // Dual-contrast crosshair with open center so the target pixel remains unobstructed
+    const gapR = 6;
+    const drawCross = (strokeStyle, lineWidth) => {
+      ctx.beginPath();
+      ctx.moveTo(cx - radius + 6, cy);
+      ctx.lineTo(cx - gapR, cy);
+      ctx.moveTo(cx + gapR, cy);
+      ctx.lineTo(cx + radius - 6, cy);
+      ctx.moveTo(cx, cy - radius + 6);
+      ctx.lineTo(cx, cy - gapR);
+      ctx.moveTo(cx, cy + gapR);
+      ctx.lineTo(cx, cy + radius - 6);
+      ctx.strokeStyle = strokeStyle;
+      ctx.lineWidth = lineWidth;
+      ctx.stroke();
+    };
+    drawCross('rgba(255, 255, 255, 0.9)', 3);
+    drawCross('rgba(24, 24, 27, 0.85)', 1.2);
+
+    // Subtle target ring around the exact center pixel
+    ctx.beginPath();
+    ctx.arc(cx, cy, gapR, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(cx, cy, gapR, 0, Math.PI * 2);
+    ctx.strokeStyle = '#1d4ed8';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    ctx.restore();
+
+    // Crisp outer rim (white ring + subtle dark hairline)
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius + 1.5, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(24, 24, 27, 0.26)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // --- Pointer, Touch Pinch/Pan, Mouse Wheel & Line Drawing ---
+
+  function getCanvasScreenPoint(ev) {
+    const rect = photoCanvas.getBoundingClientRect();
+    const scaleX = state.displayWidth / Math.max(1, rect.width);
+    const scaleY = state.displayHeight / Math.max(1, rect.height);
+    return {
+      x: (ev.clientX - rect.left) * scaleX,
+      y: (ev.clientY - rect.top) * scaleY,
+    };
+  }
+
+  function hitTestLineHandle(sx, sy, hitRadius) {
+    if (!state.line || !state.viewport) return null;
+    const p0 = D.normToScreen(state.line.x0, state.line.y0, state.viewport);
+    const p1 = D.normToScreen(state.line.x1, state.line.y1, state.viewport);
+    const d0 = Math.hypot(sx - p0.sx, sy - p0.sy);
+    const d1 = Math.hypot(sx - p1.sx, sy - p1.sy);
+    const minDist = Math.min(d0, d1);
+    if (minDist > hitRadius) return null;
+    return d0 <= d1 ? 'start' : 'end';
+  }
+
+  function getTwoPointerPinchState() {
+    const pts = Array.from(state.activePointers.values());
+    if (pts.length < 2) return null;
+    const a = pts[0];
+    const b = pts[1];
+    return {
+      midX: (a.x + b.x) / 2,
+      midY: (a.y + b.y) / 2,
+      dist: Math.hypot(b.x - a.x, b.y - a.y),
+    };
+  }
+
+  function saveDrawSnapshot() {
+    state.drawSnapshot = {
+      line: state.line ? { ...state.line } : null,
+      lastAnalysis: state.lastAnalysis,
+      pendingTapStart: state.pendingTapStart ? { ...state.pendingTapStart } : null,
+    };
+  }
+
+  function restoreDrawSnapshot() {
+    if (!state.drawSnapshot) return;
+    state.line = state.drawSnapshot.line ? { ...state.drawSnapshot.line } : null;
+    state.lastAnalysis = state.drawSnapshot.lastAnalysis;
+    state.pendingTapStart = state.drawSnapshot.pendingTapStart
+      ? { ...state.drawSnapshot.pendingTapStart }
+      : null;
+    state.drawSnapshot = null;
+  }
+
+  photoCanvas.addEventListener('pointerenter', () => {
+    state.pointerOverCanvas = true;
+    updateCanvasCursor();
+  });
+
+  photoCanvas.addEventListener('pointerleave', () => {
+    state.pointerOverCanvas = false;
+    if (state.gestureMode === 'none') {
+      photoCanvas.classList.remove('cursor-grab', 'cursor-grabbing');
+    }
+  });
+
+  photoCanvas.addEventListener('contextmenu', (ev) => {
+    if (state.offscreen) ev.preventDefault();
+  });
+
+  // Prevent Safari legacy gesture zoom over the canvas
+  photoCanvas.addEventListener('gesturestart', (ev) => ev.preventDefault());
+  photoCanvas.addEventListener('gesturechange', (ev) => ev.preventDefault());
+
+  photoCanvas.addEventListener('pointerdown', (ev) => {
+    if (!state.offscreen || !state.viewport) return;
+    ev.preventDefault();
+    try {
+      photoCanvas.setPointerCapture(ev.pointerId);
+    } catch {
+      // Synthetic pointer events may not support capture
+    }
+
+    const screenPt = getCanvasScreenPoint(ev);
+    state.activePointers.set(ev.pointerId, {
+      x: screenPt.x,
+      y: screenPt.y,
+      pointerType: ev.pointerType,
+    });
+
+    // Two or more pointers -> two-finger pinch zoom & drag pan
+    if (state.activePointers.size >= 2) {
+      if (state.gestureMode === 'draw') {
+        restoreDrawSnapshot();
+        state.dragMode = null;
+        state.activeDrawPointerId = null;
+        hideLoupe();
+      }
+      state.gestureMode = 'pinch';
+      state.pinchPrev = getTwoPointerPinchState();
+      updateCanvasCursor();
+      drawCanvas();
+      return;
+    }
+
+    // Mouse pan: middle button (1), right button (2), or Space + left button (0)
+    const isMousePan =
+      ev.pointerType !== 'touch' &&
+      (ev.button === 1 || ev.button === 2 || (state.spacePressed && ev.button === 0));
+    if (isMousePan) {
+      state.gestureMode = 'pan';
+      state.panPrev = { x: screenPt.x, y: screenPt.y };
+      updateCanvasCursor();
+      return;
+    }
+
+    // Ignore non-primary mouse buttons
+    if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+
+    const normPt = D.screenToNorm(screenPt.x, screenPt.y, state.viewport, true);
+    const hitRadius =
+      ev.pointerType === 'touch' ? HANDLE_HIT_RADIUS_TOUCH : HANDLE_HIT_RADIUS_MOUSE;
+
+    saveDrawSnapshot();
+    state.activeDrawPointerId = ev.pointerId;
+    state.activeDrawPointerType = ev.pointerType || 'mouse';
+    state.drawStartScreen = { x: screenPt.x, y: screenPt.y };
+
+    // 1. Check endpoint handle drag (constant screen hit-area >= 44px)
+    const hitHandle = hitTestLineHandle(screenPt.x, screenPt.y, hitRadius);
+    if (hitHandle) {
+      state.gestureMode = 'draw';
+      state.dragMode = hitHandle;
+      const anchorNorm =
+        hitHandle === 'start'
+          ? { x: state.line.x0, y: state.line.y0 }
+          : { x: state.line.x1, y: state.line.y1 };
+      const anchorScreen = D.normToScreen(anchorNorm.x, anchorNorm.y, state.viewport);
+      showLoupeAt(anchorNorm, { x: anchorScreen.sx, y: anchorScreen.sy });
+      updateCanvasCursor();
+      drawCanvas();
+      return;
+    }
+
+    // 2. If user previously tapped a start point, complete the line (2-tap mode)
     if (state.pendingTapStart) {
-      const distPx = Math.hypot(
-        (pt.x - state.pendingTapStart.x) * state.displayWidth,
-        (pt.y - state.pendingTapStart.y) * state.displayHeight
+      const startScreen = D.normToScreen(
+        state.pendingTapStart.x,
+        state.pendingTapStart.y,
+        state.viewport
       );
-      if (distPx >= 18) {
+      const distScreen = Math.hypot(screenPt.x - startScreen.sx, screenPt.y - startScreen.sy);
+      if (distScreen >= 14) {
         state.line = {
           x0: state.pendingTapStart.x,
           y0: state.pendingTapStart.y,
-          x1: pt.x,
-          y1: pt.y,
+          x1: normPt.x,
+          y1: normPt.y,
         };
         state.pendingTapStart = null;
+        state.gestureMode = 'draw';
         state.dragMode = 'end';
+        showLoupeAt(normPt, screenPt);
+        updateCanvasCursor();
         drawCanvas();
         return;
       }
     }
 
+    // 3. Start drawing a new line
+    state.gestureMode = 'draw';
     state.dragMode = 'new';
     state.lastAnalysis = null;
-    state.line = { x0: pt.x, y0: pt.y, x1: pt.x, y1: pt.y };
+    state.line = { x0: normPt.x, y0: normPt.y, x1: normPt.x, y1: normPt.y };
+    updateCanvasCursor();
     drawCanvas();
   });
 
   photoCanvas.addEventListener('pointermove', (ev) => {
-    if (!state.dragMode || !state.line) return;
-    ev.preventDefault();
-    const pt = getCanvasNormPoint(ev);
+    if (!state.offscreen || !state.viewport) return;
+    const screenPt = getCanvasScreenPoint(ev);
 
-    if (state.dragMode === 'start') {
-      state.line.x0 = pt.x;
-      state.line.y0 = pt.y;
-    } else {
-      state.line.x1 = pt.x;
-      state.line.y1 = pt.y;
+    if (state.gestureMode === 'none') {
+      if (ev.pointerType === 'mouse') {
+        updateCanvasCursor(screenPt);
+      }
+      return;
     }
-    drawCanvas();
+
+    if (!state.activePointers.has(ev.pointerId)) return;
+    ev.preventDefault();
+    state.activePointers.set(ev.pointerId, {
+      x: screenPt.x,
+      y: screenPt.y,
+      pointerType: ev.pointerType,
+    });
+
+    if (state.gestureMode === 'pinch') {
+      const nextPinch = getTwoPointerPinchState();
+      if (nextPinch && state.pinchPrev) {
+        state.viewport = D.pinchViewport(state.viewport, state.pinchPrev, nextPinch);
+        state.pinchPrev = nextPinch;
+        updateZoomControls();
+        drawCanvas();
+      }
+      return;
+    }
+
+    if (state.gestureMode === 'pan' && state.panPrev) {
+      const dx = screenPt.x - state.panPrev.x;
+      const dy = screenPt.y - state.panPrev.y;
+      state.viewport = D.panViewport(state.viewport, dx, dy);
+      state.panPrev = { x: screenPt.x, y: screenPt.y };
+      updateZoomControls();
+      drawCanvas();
+      return;
+    }
+
+    if (
+      state.gestureMode === 'draw' &&
+      ev.pointerId === state.activeDrawPointerId &&
+      state.dragMode &&
+      state.line
+    ) {
+      const normPt = D.screenToNorm(screenPt.x, screenPt.y, state.viewport, true);
+      if (state.dragMode === 'start') {
+        state.line.x0 = normPt.x;
+        state.line.y0 = normPt.y;
+      } else {
+        state.line.x1 = normPt.x;
+        state.line.y1 = normPt.y;
+      }
+
+      if (state.dragMode === 'new') {
+        const moved = state.drawStartScreen
+          ? Math.hypot(
+              screenPt.x - state.drawStartScreen.x,
+              screenPt.y - state.drawStartScreen.y
+            )
+          : 0;
+        if (moved >= 4) {
+          showLoupeAt(normPt, screenPt);
+        }
+      } else {
+        showLoupeAt(normPt, screenPt);
+      }
+
+      drawCanvas();
+    }
   });
 
   function finishLineGesture() {
-    if (!state.dragMode || !state.line) return;
+    if (!state.dragMode || !state.line || !state.viewport) return;
     const mode = state.dragMode;
     state.dragMode = null;
+    state.drawSnapshot = null;
 
-    const dx = (state.line.x1 - state.line.x0) * state.displayWidth;
-    const dy = (state.line.y1 - state.line.y0) * state.displayHeight;
-    const dist = Math.hypot(dx, dy);
+    const p0 = D.normToScreen(state.line.x0, state.line.y0, state.viewport);
+    const p1 = D.normToScreen(state.line.x1, state.line.y1, state.viewport);
+    const screenDist = Math.hypot(p1.sx - p0.sx, p1.sy - p0.sy);
+    const imgDist = Math.hypot(
+      (state.line.x1 - state.line.x0) * (state.viewport.imgW - 1),
+      (state.line.y1 - state.line.y0) * (state.viewport.imgH - 1)
+    );
 
-    if (dist < 18) {
+    if (mode === 'new' && screenDist < 14 && imgDist < 16) {
       // Short tap: keep as start anchor for tap-then-tap workflow
-      if (mode === 'new') {
-        state.pendingTapStart = { x: state.line.x0, y: state.line.y0 };
-        state.line = null;
-        canvasStatus.textContent = '反対側の端をタップしてください';
-        drawCanvas();
-      }
+      state.pendingTapStart = { x: state.line.x0, y: state.line.y0 };
+      state.line = null;
+      canvasStatus.textContent = '反対側の端をタップしてください';
+      drawCanvas();
       return;
     }
 
@@ -387,40 +823,204 @@
     runLineAnalysis();
   }
 
-  photoCanvas.addEventListener('pointerup', finishLineGesture);
-  photoCanvas.addEventListener('pointercancel', () => {
-    state.dragMode = null;
+  function handlePointerEnd(ev) {
+    state.activePointers.delete(ev.pointerId);
+    try {
+      if (photoCanvas.hasPointerCapture(ev.pointerId)) {
+        photoCanvas.releasePointerCapture(ev.pointerId);
+      }
+    } catch {
+      // Ignore release errors on synthetic events
+    }
+
+    if (state.gestureMode === 'pinch') {
+      state.pinchPrev = null;
+      state.gestureMode = state.activePointers.size === 0 ? 'none' : 'pinch-cooldown';
+      updateCanvasCursor();
+      return;
+    }
+
+    if (state.gestureMode === 'pinch-cooldown') {
+      if (state.activePointers.size === 0) {
+        state.gestureMode = 'none';
+        updateCanvasCursor();
+      }
+      return;
+    }
+
+    if (state.gestureMode === 'pan') {
+      state.panPrev = null;
+      state.gestureMode = 'none';
+      updateCanvasCursor();
+      return;
+    }
+
+    if (state.gestureMode === 'draw' && ev.pointerId === state.activeDrawPointerId) {
+      hideLoupe();
+      state.gestureMode = 'none';
+      state.activeDrawPointerId = null;
+      updateCanvasCursor();
+      if (ev.type === 'pointercancel') {
+        restoreDrawSnapshot();
+        state.dragMode = null;
+        drawCanvas();
+        return;
+      }
+      finishLineGesture();
+    }
+  }
+
+  photoCanvas.addEventListener('pointerup', handlePointerEnd);
+  photoCanvas.addEventListener('pointercancel', handlePointerEnd);
+
+  // Wheel / Trackpad pinch (ctrl+wheel) & two-finger trackpad scroll pan over the canvas
+  photoCanvas.addEventListener(
+    'wheel',
+    (ev) => {
+      if (!state.offscreen || !state.viewport) return;
+      // Prevent page scroll/browser zoom only while the pointer is over the canvas
+      ev.preventDefault();
+
+      const vp = state.viewport;
+      const screenPt = getCanvasScreenPoint(ev);
+      const unitScale =
+        ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? vp.viewH : 1;
+      const dx = ev.deltaX * unitScale;
+      const dy = ev.deltaY * unitScale;
+
+      if (ev.ctrlKey || ev.metaKey) {
+        // Trackpad pinch or Ctrl+wheel -> zoom around cursor
+        const factor = Math.exp(-clamp(dy, -160, 160) * 0.012);
+        state.viewport = D.zoomViewportAt(vp, vp.zoom * factor, screenPt.x, screenPt.y);
+      } else {
+        const hasHorizontal = Math.abs(ev.deltaX) > 0;
+        const absY = Math.abs(ev.deltaY);
+        const isDiscreteMouseWheel =
+          ev.deltaMode !== 0 ||
+          (absY >= 40 &&
+            (absY % 10 === 0 ||
+              (typeof ev.wheelDeltaY === 'number' &&
+                ev.wheelDeltaY !== 0 &&
+                ev.wheelDeltaY % 120 === 0)));
+
+        if (hasHorizontal || (vp.zoom > 1.001 && !isDiscreteMouseWheel)) {
+          // Plain two-finger trackpad scroll -> pan
+          state.viewport = D.panViewport(vp, -dx, -dy);
+        } else {
+          // Regular mouse wheel -> zoom around cursor
+          const factor = Math.exp(-clamp(dy, -240, 240) * 0.0022);
+          state.viewport = D.zoomViewportAt(vp, vp.zoom * factor, screenPt.x, screenPt.y);
+        }
+      }
+
+      updateZoomControls();
+      drawCanvas();
+    },
+    { passive: false }
+  );
+
+  // Spacebar hold for mouse drag pan
+  function isTextOrMenuTarget(el) {
+    if (!el || el === document.body || el === photoCanvas) return false;
+    const tag = el.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+      return true;
+    }
+    return Boolean(el.closest && el.closest('.dropdown-menu'));
+  }
+
+  window.addEventListener('keydown', (ev) => {
+    if (ev.code !== 'Space') return;
+    if (!state.offscreen || !state.pointerOverCanvas) return;
+    if (isTextOrMenuTarget(ev.target) || isTextOrMenuTarget(document.activeElement)) {
+      return;
+    }
+    ev.preventDefault();
+    if (!state.spacePressed) {
+      state.spacePressed = true;
+      updateCanvasCursor();
+    }
   });
 
-  // --- Pixel Sampling Along Line (±4px Perpendicular Strip) ---
+  window.addEventListener('keyup', (ev) => {
+    if (ev.code !== 'Space') return;
+    if (state.spacePressed) {
+      state.spacePressed = false;
+      updateCanvasCursor();
+    }
+  });
+
+  window.addEventListener('blur', () => {
+    if (state.spacePressed) {
+      state.spacePressed = false;
+      updateCanvasCursor();
+    }
+  });
+
+  // Zoom overlay buttons (+, -, フィット)
+  function zoomByCenter(multiplier) {
+    if (!state.offscreen || !state.viewport) return;
+    const vp = state.viewport;
+    state.viewport = D.zoomViewportAt(vp, vp.zoom * multiplier, vp.viewW / 2, vp.viewH / 2);
+    updateZoomControls();
+    drawCanvas();
+  }
+
+  zoomInBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    if (ev.detail > 0) ev.currentTarget.blur();
+    zoomByCenter(ZOOM_STEP);
+  });
+
+  zoomOutBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    if (ev.detail > 0) ev.currentTarget.blur();
+    zoomByCenter(1 / ZOOM_STEP);
+  });
+
+  zoomResetBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    if (ev.detail > 0) ev.currentTarget.blur();
+    if (!state.offscreen || !state.viewport) return;
+    state.viewport = D.createFitViewport(
+      state.viewport.imgW,
+      state.viewport.imgH,
+      state.viewport.viewW,
+      state.viewport.viewH
+    );
+    updateZoomControls();
+    drawCanvas();
+  });
+
+  // --- Pixel Sampling Along Line (Full-Resolution Image Space, Zoom-Independent) ---
 
   function sampleLinePixels() {
     const off = state.offscreen;
     const octx = off.getContext('2d', { willReadFrequently: true });
     const ow = off.width;
     const oh = off.height;
-    const imgData = octx.getImageData(0, 0, ow, oh).data;
 
-    const x0 = state.line.x0 * (ow - 1);
-    const y0 = state.line.y0 * (oh - 1);
-    const x1 = state.line.x1 * (ow - 1);
-    const y1 = state.line.y1 * (oh - 1);
-
-    const dx = x1 - x0;
-    const dy = y1 - y0;
-    const len = Math.hypot(dx, dy);
+    const { x0, y0, x1, y1, dx, dy, len, sampleCount, halfWidth } = D.computeSamplingParams(
+      state.line,
+      ow,
+      oh
+    );
     if (len < 12) return [];
+
+    // Read only the padded bounding box around the line from the full-res offscreen canvas
+    const pad = halfWidth + 2;
+    const minX = clamp(Math.floor(Math.min(x0, x1) - pad), 0, ow - 1);
+    const minY = clamp(Math.floor(Math.min(y0, y1) - pad), 0, oh - 1);
+    const maxX = clamp(Math.ceil(Math.max(x0, x1) + pad), 0, ow - 1);
+    const maxY = clamp(Math.ceil(Math.max(y0, y1) + pad), 0, oh - 1);
+    const boxW = Math.max(1, maxX - minX + 1);
+    const boxH = Math.max(1, maxY - minY + 1);
+    const imgData = octx.getImageData(minX, minY, boxW, boxH).data;
 
     const tx = dx / len;
     const ty = dy / len;
     const nx = -ty;
     const ny = tx;
-
-    // Sample count scaled cleanly between 160 and 360 points
-    const sampleCount = clamp(Math.round(len), 160, 360);
-    // Perpendicular strip half-width (~±4 display px, scaled gently to offscreen resolution)
-    const imgPerDisplay = ow / Math.max(1, state.displayWidth);
-    const halfWidth = clamp(Math.round(4 * imgPerDisplay), 3, 9);
 
     const samples = new Array(sampleCount);
 
@@ -433,8 +1033,8 @@
       for (let d = -halfWidth; d <= halfWidth; d++) {
         const px = Math.round(cx + nx * d);
         const py = Math.round(cy + ny * d);
-        if (px < 0 || px >= ow || py < 0 || py >= oh) continue;
-        const idx = (py * ow + px) * 4;
+        if (px < minX || px > maxX || py < minY || py > maxY) continue;
+        const idx = ((py - minY) * boxW + (px - minX)) * 4;
         const r = imgData[idx];
         const g = imgData[idx + 1];
         const b = imgData[idx + 2];
@@ -960,6 +1560,9 @@
     state.line = null;
     state.pendingTapStart = null;
     state.lastAnalysis = null;
+    state.dragMode = null;
+    state.gestureMode = 'none';
+    hideLoupe();
     clearLineBtn.hidden = true;
     canvasGuide.hidden = false;
     analysisMeta.hidden = true;

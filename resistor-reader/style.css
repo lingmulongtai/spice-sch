@@ -313,7 +313,7 @@ button:focus-visible {
   display: flex;
   justify-content: center;
   align-items: center;
-  min-height: 180px;
+  min-height: 240px;
 }
 
 #photoCanvas {
@@ -324,6 +324,70 @@ button:focus-visible {
   cursor: crosshair;
   user-select: none;
   -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+#photoCanvas.cursor-grab {
+  cursor: grab;
+}
+
+#photoCanvas.cursor-grabbing {
+  cursor: grabbing;
+}
+
+.canvas-zoom-controls {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 10;
+  display: inline-flex;
+  align-items: center;
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 2px 8px rgba(24, 24, 27, 0.1);
+  overflow: hidden;
+}
+
+.zoom-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0 6px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 0.95rem;
+  font-weight: 600;
+  line-height: 1;
+  transition: background-color 0.12s ease, opacity 0.12s ease;
+}
+
+.zoom-btn + .zoom-btn {
+  border-left: 1px solid var(--border);
+}
+
+.zoom-fit-btn {
+  padding: 0 10px;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.zoom-btn:hover:not(:disabled) {
+  background: var(--surface-subtle);
+}
+
+.zoom-btn:active:not(:disabled) {
+  background: var(--border);
+}
+
+.zoom-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 
 .canvas-guide {
@@ -331,6 +395,7 @@ button:focus-visible {
   bottom: 10px;
   left: 50%;
   transform: translateX(-50%);
+  max-width: calc(100% - 24px);
   background: rgba(24, 24, 27, 0.78);
   color: #ffffff;
   font-size: 0.78rem;
@@ -339,6 +404,8 @@ button:focus-visible {
   border-radius: 999px;
   pointer-events: none;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .analysis-meta {
