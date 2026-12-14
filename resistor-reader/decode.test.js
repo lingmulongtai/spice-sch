@@ -232,3 +232,91 @@ test('analyzeLineSamples: 6-band precision resistor with slight white-background
   assert.equal(res.decoded.formattedTempco, '100 ppm/K');
 });
 
+test('viewport fit and screen<->image coordinate round-trip', () => {
+  // Wide image (1600x800) inside 400x300 viewport -> letterboxed vertically
+  const vp = decode.createFitViewport(1600, 800, 400, 300);
+  assert.equal(vp.fitScale, 0.25);
+  assert.equal(vp.zoom, 1);
+  assert.equal(vp.offsetX, 0);
+  assert.equal(vp.offsetY, 50);
+
+  const s = decode.imageToScreen(800, 400, vp);
+  assert.equal(s.sx, 200);
+  assert.equal(s.sy, 150);
+
+  const img = decode.screenToImage(s.sx, s.sy, vp);
+  assert.equal(img.ix, 800);
+  assert.equal(img.iy, 400);
+
+  const norm = decode.screenToNorm(s.sx, s.sy, vp);
+  assert.equal(norm.x, 0.5);
+  assert.equal(norm.y, 0.5);
+});
+
+test('zoomViewportAt pins focal image point and clamps zoom/bounds', () => {
+  const fit = decode.createFitViewport(2000, 1000, 500, 400);
+  const focalX = 320;
+  const focalY = 230;
+  const before = decode.screenToImage(focalX, focalY, fit);
+
+  const zoomed = decode.zoomViewportAt(fit, 4, focalX, focalY);
+  assert.equal(zoomed.zoom, 4);
+  const after = decode.screenToImage(focalX, focalY, zoomed);
+  assert.ok(Math.abs(after.ix - before.ix) < 1e-6);
+  assert.ok(Math.abs(after.iy - before.iy) < 1e-6);
+
+  // Normalized line point maps back to identical image coordinate after zoom + pan
+  const linePt = { x: 0.35, y: 0.62 };
+  const panned = decode.panViewport(zoomed, -60, 45);
+  const screenPt = decode.normToScreen(linePt.x, linePt.y, panned);
+  const roundTrip = decode.screenToNorm(screenPt.sx, screenPt.sy, panned);
+  assert.ok(Math.abs(roundTrip.x - linePt.x) < 1e-9);
+  assert.ok(Math.abs(roundTrip.y - linePt.y) < 1e-9);
+
+  // Zoom clamping to [1, 8]
+  const overMax = decode.zoomViewportAt(fit, 20, 250, 200);
+  assert.equal(overMax.zoom, decode.VIEWPORT_MAX_ZOOM);
+  const underMin = decode.zoomViewportAt(zoomed, 0.2, 250, 200);
+  assert.equal(underMin.zoom, decode.VIEWPORT_MIN_ZOOM);
+  assert.equal(underMin.offsetX, fit.offsetX);
+  assert.equal(underMin.offsetY, fit.offsetY);
+});
+
+test('pinchViewport zooms around pinch midpoint and translates simultaneously', () => {
+  const fit = decode.createFitViewport(1200, 900, 400, 300);
+  const prev = { midX: 180, midY: 140, dist: 100 };
+  const next = { midX: 210, midY: 165, dist: 250 };
+  const anchorImg = decode.screenToImage(prev.midX, prev.midY, fit);
+
+  const pinched = decode.pinchViewport(fit, prev, next);
+  assert.ok(Math.abs(pinched.zoom - 2.5) < 1e-9);
+  const movedScreen = decode.imageToScreen(anchorImg.ix, anchorImg.iy, pinched);
+  assert.ok(Math.abs(movedScreen.sx - next.midX) < 1e-6);
+  assert.ok(Math.abs(movedScreen.sy - next.midY) < 1e-6);
+});
+
+test('resizeViewport preserves zoom and centered image point', () => {
+  const fit = decode.createFitViewport(1600, 1200, 400, 300);
+  const zoomed = decode.panViewport(decode.zoomViewportAt(fit, 3, 200, 150), -40, 25);
+  const centerBefore = decode.screenToImage(zoomed.viewW / 2, zoomed.viewH / 2, zoomed);
+
+  const resized = decode.resizeViewport(zoomed, 600, 450);
+  assert.equal(resized.zoom, 3);
+  const centerAfter = decode.screenToImage(resized.viewW / 2, resized.viewH / 2, resized);
+  assert.ok(Math.abs(centerAfter.ix - centerBefore.ix) < 1e-6);
+  assert.ok(Math.abs(centerAfter.iy - centerBefore.iy) < 1e-6);
+});
+
+test('computeSamplingParams depends only on image geometry, not display or zoom', () => {
+  const line = { x0: 0.2, y0: 0.5, x1: 0.8, y1: 0.5 };
+  const pSmall = decode.computeSamplingParams(line, 500, 400);
+  assert.ok(Math.abs(pSmall.len - 299.4) < 0.5);
+  assert.equal(pSmall.halfWidth, 4); // ~±4px on a ~300px resistor
+  assert.equal(pSmall.sampleCount, 299);
+
+  const pHiRes = decode.computeSamplingParams(line, 4000, 3000);
+  assert.equal(pHiRes.sampleCount, 360);
+  assert.equal(pHiRes.halfWidth, 16);
+});
+
+

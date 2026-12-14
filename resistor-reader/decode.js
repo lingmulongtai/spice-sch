@@ -1134,6 +1134,182 @@
     };
   }
 
+  const VIEWPORT_MIN_ZOOM = 1;
+  const VIEWPORT_MAX_ZOOM = 8;
+
+  /**
+   * Create a viewport state that fits (contain) an image inside the display canvas.
+   */
+  function createFitViewport(imgW, imgH, viewW, viewH) {
+    const safeImgW = Math.max(1, imgW);
+    const safeImgH = Math.max(1, imgH);
+    const safeViewW = Math.max(1, viewW);
+    const safeViewH = Math.max(1, viewH);
+    const fitScale = Math.min(safeViewW / safeImgW, safeViewH / safeImgH);
+    const scaledW = safeImgW * fitScale;
+    const scaledH = safeImgH * fitScale;
+    return {
+      imgW: safeImgW,
+      imgH: safeImgH,
+      viewW: safeViewW,
+      viewH: safeViewH,
+      fitScale,
+      zoom: VIEWPORT_MIN_ZOOM,
+      scale: fitScale,
+      offsetX: (safeViewW - scaledW) / 2,
+      offsetY: (safeViewH - scaledH) / 2,
+    };
+  }
+
+  /**
+   * Clamp zoom to [1, 8] and keep image within viewport bounds (centered when smaller than viewport).
+   */
+  function clampViewport(vp) {
+    const zoom = clamp(vp.zoom, VIEWPORT_MIN_ZOOM, VIEWPORT_MAX_ZOOM);
+    const scale = vp.fitScale * zoom;
+    const scaledW = vp.imgW * scale;
+    const scaledH = vp.imgH * scale;
+    const offsetX =
+      scaledW <= vp.viewW
+        ? (vp.viewW - scaledW) / 2
+        : clamp(vp.offsetX, vp.viewW - scaledW, 0);
+    const offsetY =
+      scaledH <= vp.viewH
+        ? (vp.viewH - scaledH) / 2
+        : clamp(vp.offsetY, vp.viewH - scaledH, 0);
+    return {
+      imgW: vp.imgW,
+      imgH: vp.imgH,
+      viewW: vp.viewW,
+      viewH: vp.viewH,
+      fitScale: vp.fitScale,
+      zoom,
+      scale,
+      offsetX,
+      offsetY,
+    };
+  }
+
+  /**
+   * Convert canvas CSS coordinates (sx, sy) to image pixel coordinates (ix, iy).
+   */
+  function screenToImage(sx, sy, vp) {
+    return {
+      ix: (sx - vp.offsetX) / vp.scale,
+      iy: (sy - vp.offsetY) / vp.scale,
+    };
+  }
+
+  /**
+   * Convert image pixel coordinates (ix, iy) to canvas CSS coordinates (sx, sy).
+   */
+  function imageToScreen(ix, iy, vp) {
+    return {
+      sx: vp.offsetX + ix * vp.scale,
+      sy: vp.offsetY + iy * vp.scale,
+    };
+  }
+
+  /**
+   * Convert canvas CSS coordinates to normalized [0..1] image coordinates.
+   */
+  function screenToNorm(sx, sy, vp, clampToImage = true) {
+    const { ix, iy } = screenToImage(sx, sy, vp);
+    let x = ix / vp.imgW;
+    let y = iy / vp.imgH;
+    if (clampToImage) {
+      x = clamp(x, 0, 1);
+      y = clamp(y, 0, 1);
+    }
+    return { x, y };
+  }
+
+  /**
+   * Convert normalized [0..1] image coordinates to canvas CSS coordinates.
+   */
+  function normToScreen(nx, ny, vp) {
+    return imageToScreen(nx * vp.imgW, ny * vp.imgH, vp);
+  }
+
+  /**
+   * Zoom viewport to targetZoom while keeping the image point under (focalX, focalY) stationary.
+   */
+  function zoomViewportAt(vp, targetZoom, focalX, focalY) {
+    const { ix, iy } = screenToImage(focalX, focalY, vp);
+    const nextZoom = clamp(targetZoom, VIEWPORT_MIN_ZOOM, VIEWPORT_MAX_ZOOM);
+    const nextScale = vp.fitScale * nextZoom;
+    return clampViewport({
+      ...vp,
+      zoom: nextZoom,
+      scale: nextScale,
+      offsetX: focalX - ix * nextScale,
+      offsetY: focalY - iy * nextScale,
+    });
+  }
+
+  /**
+   * Pan viewport by screen CSS pixel deltas (dx, dy).
+   */
+  function panViewport(vp, dx, dy) {
+    return clampViewport({
+      ...vp,
+      offsetX: vp.offsetX + dx,
+      offsetY: vp.offsetY + dy,
+    });
+  }
+
+  /**
+   * Apply simultaneous two-finger pinch zoom and midpoint translation.
+   */
+  function pinchViewport(vp, prev, next) {
+    const { ix, iy } = screenToImage(prev.midX, prev.midY, vp);
+    const ratio = prev.dist > 1 && next.dist > 1 ? next.dist / prev.dist : 1;
+    const nextZoom = clamp(vp.zoom * ratio, VIEWPORT_MIN_ZOOM, VIEWPORT_MAX_ZOOM);
+    const nextScale = vp.fitScale * nextZoom;
+    return clampViewport({
+      ...vp,
+      zoom: nextZoom,
+      scale: nextScale,
+      offsetX: next.midX - ix * nextScale,
+      offsetY: next.midY - iy * nextScale,
+    });
+  }
+
+  /**
+   * Update viewport for a resized canvas while preserving zoom and the image point at viewport center.
+   */
+  function resizeViewport(vp, newViewW, newViewH) {
+    const centerImg = screenToImage(vp.viewW / 2, vp.viewH / 2, vp);
+    const base = createFitViewport(vp.imgW, vp.imgH, newViewW, newViewH);
+    const nextZoom = clamp(vp.zoom, VIEWPORT_MIN_ZOOM, VIEWPORT_MAX_ZOOM);
+    const nextScale = base.fitScale * nextZoom;
+    return clampViewport({
+      ...base,
+      zoom: nextZoom,
+      scale: nextScale,
+      offsetX: base.viewW / 2 - centerImg.ix * nextScale,
+      offsetY: base.viewH / 2 - centerImg.iy * nextScale,
+    });
+  }
+
+  /**
+   * Compute zoom-independent, image-resolution sampling geometry along a normalized line.
+   * Perpendicular averaging half-width scales with resistor line length in image pixels (~1.5%, clamped 2..16px),
+   * roughly equivalent to ±4px on a 300px resistor while remaining invariant to display size and zoom.
+   */
+  function computeSamplingParams(line, imgW, imgH) {
+    const x0 = line.x0 * (imgW - 1);
+    const y0 = line.y0 * (imgH - 1);
+    const x1 = line.x1 * (imgW - 1);
+    const y1 = line.y1 * (imgH - 1);
+    const dx = x1 - x0;
+    const dy = y1 - y0;
+    const len = Math.hypot(dx, dy);
+    const sampleCount = clamp(Math.round(len), 160, 360);
+    const halfWidth = clamp(Math.round(len * 0.015), 2, 16);
+    return { x0, y0, x1, y1, dx, dy, len, sampleCount, halfWidth };
+  }
+
   return {
     COLORS,
     COLOR_MAP,
@@ -1141,6 +1317,8 @@
     E96_SERIES,
     BAND_ROLES,
     ROLE_LABELS_JA,
+    VIEWPORT_MIN_ZOOM,
+    VIEWPORT_MAX_ZOOM,
     rgbToHsv,
     rgbToLab,
     deltaE76,
@@ -1155,5 +1333,16 @@
     computeWhiteBalanceGains,
     orientBands,
     analyzeLineSamples,
+    createFitViewport,
+    clampViewport,
+    screenToImage,
+    imageToScreen,
+    screenToNorm,
+    normToScreen,
+    zoomViewportAt,
+    panViewport,
+    pinchViewport,
+    resizeViewport,
+    computeSamplingParams,
   };
 });
